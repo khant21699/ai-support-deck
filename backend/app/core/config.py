@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     cookie_domain: str | None = None
     session_hours: int = 12
 
+    # How many tickets the public form accepts in each time window
+    ticket_limit_per_ip: int = 5  # from one network address
+    ticket_limit_per_email: int = 3  # with one customer email
+    ticket_limit_window_minutes: int = 10
+
     # Chat model: writes replies and classifies tickets
     llm_provider: Literal["ollama", "openai_compatible", "anthropic"] = "ollama"
     llm_model: str = "qwen2.5:7b"

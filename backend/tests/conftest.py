@@ -20,6 +20,9 @@ def default_settings(monkeypatch):
     """
     defaults = {
         "database_url": NO_DATABASE,
+        "ticket_limit_per_ip": 5,
+        "ticket_limit_per_email": 3,
+        "ticket_limit_window_minutes": 10,
         "llm_provider": "ollama",
         "llm_model": "qwen2.5:7b",
         "llm_base_url": "",

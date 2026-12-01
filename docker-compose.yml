@@ -23,6 +23,9 @@ services:
       SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CORS_ORIGINS: http://localhost:3000
+      TICKET_LIMIT_PER_IP: ${TICKET_LIMIT_PER_IP:-5}
+      TICKET_LIMIT_PER_EMAIL: ${TICKET_LIMIT_PER_EMAIL:-3}
+      TICKET_LIMIT_WINDOW_MINUTES: ${TICKET_LIMIT_WINDOW_MINUTES:-10}
       # Models are configured from the root .env (see .env.example); defaults use Ollama on the host.
       OLLAMA_URL: http://host.docker.internal:11434
       LLM_PROVIDER: ${LLM_PROVIDER:-ollama}

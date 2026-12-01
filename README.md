@@ -17,7 +17,8 @@ Next.js (web)  ──►  FastAPI (api)  ──►  Postgres (+ pgvector for sea
 
 **For customers**
 - A public ticket form with validation (valid email, subject and message length limits).
-- Spam protection: each IP address can submit 5 tickets per 10 minutes.
+- Spam protection: in any 10 minutes, one IP address can submit 5 tickets and one email address 3. Change this with
+  `TICKET_LIMIT_PER_IP`, `TICKET_LIMIT_PER_EMAIL` and `TICKET_LIMIT_WINDOW_MINUTES`.
 
 **For agents**
 - Login with two roles, `agent` and `admin` (see **Who can do what** below). The session is an httpOnly cookie.
@@ -219,6 +220,11 @@ Docker Compose is only for working on your own computer. For a public site:
 
 On the backend host set `DATABASE_URL`, `SECRET_KEY`, `CORS_ORIGINS` (your Vercel address) and
 `COOKIE_SECURE=true`. Ollama is not available there, so also set `LLM_*` and `EMBED_*` to a hosted provider.
+
+**Check the IP rate limit after deploying.** A host puts a proxy in front of the API, so every visitor can appear to
+have the same address and share one limit. Uvicorn reads the real address from the proxy only if
+`FORWARDED_ALLOW_IPS` names the proxy. `*` trusts any sender, which lets a visitor fake their address; the email
+limit still applies.
 
 ### Setting up the production database
 
