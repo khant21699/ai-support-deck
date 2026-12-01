@@ -1,42 +1,23 @@
-"""The three kinds of people: anonymous visitors, agents and admins. Uses an in-memory SQLite database."""
+"""The three kinds of people: anonymous visitors, agents and admins."""
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
 
-from app.core.db import get_db
 from app.core.security import hash_password
 from app.main import app
-from app.models import AiDraft, Message, Ticket, User
 from app.routers import tickets as tickets_router
 
 TICKET = {"subject": "Charged twice", "body": "I was charged twice this month.", "customer_email": "sam@example.com"}
+ADD_USER = "INSERT INTO users (email, password_hash, role) VALUES (%s, %s, %s) RETURNING id"
 
 
-@pytest.fixture()
-def database(monkeypatch):
-    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    SQLModel.metadata.create_all(engine, tables=[User.__table__, Ticket.__table__, Message.__table__, AiDraft.__table__])
-    Session = sessionmaker(bind=engine, expire_on_commit=False)
-
-    with Session() as db:
-        db.add(User(email="admin@example.com", password_hash=hash_password("admin password"), role="admin"))
-        db.add(User(email="agent@example.com", password_hash=hash_password("agent password"), role="agent"))
-        db.commit()
-
-    def override_get_db():
-        db = Session()
-        try:
-            yield db
-        finally:
-            db.close()
-
-    app.dependency_overrides[get_db] = override_get_db
+@pytest.fixture(autouse=True)
+def team(database, monkeypatch):
+    """Every test here starts with one admin and one agent."""
+    with database() as db:
+        db.execute(ADD_USER, ["admin@example.com", hash_password("admin password"), "admin"])
+        db.execute(ADD_USER, ["agent@example.com", hash_password("agent password"), "agent"])
+    tickets_router._hits.clear()  # forget earlier tests' ticket submissions (rate limit)
     monkeypatch.setattr(tickets_router, "process_ticket", lambda ticket_id: None)  # no AI in these tests
-    yield Session
-    app.dependency_overrides.clear()
 
 
 def visitor():
@@ -157,11 +138,11 @@ def test_a_removed_agent_is_locked_out_straight_away(admin, agent):
 
 def test_removing_an_agent_keeps_their_tickets(database, admin):
     with database() as db:
-        agent_row = db.query(User).filter_by(email="agent@example.com").one()
-        db.add(Ticket(subject="Assigned to agent", body="Some body text here.", customer_email="c@example.com",
-                      assignee_id=agent_row.id))
-        db.commit()
-        agent_id = str(agent_row.id)
+        agent_id = db.execute("SELECT id FROM users WHERE email = 'agent@example.com'").fetchone()["id"]
+        db.execute(
+            "INSERT INTO tickets (subject, body, customer_email, assignee_id) VALUES (%s, %s, %s, %s)",
+            ["Assigned to agent", "Some body text here.", "c@example.com", agent_id],
+        )
 
     assert admin.delete(f"/users/{agent_id}").status_code == 204
     tickets = admin.get("/tickets").json()
@@ -180,10 +161,7 @@ def test_removing_an_unknown_person_is_a_404(admin):
 
 def test_only_admins_can_remove_people(database, agent):
     with database() as db:
-        other = User(email="other@example.com", password_hash=hash_password("password123"), role="agent")
-        db.add(other)
-        db.commit()
-        other_id = str(other.id)
+        other_id = db.execute(ADD_USER, ["other@example.com", hash_password("password123"), "agent"]).fetchone()["id"]
     assert agent.delete(f"/users/{other_id}").status_code == 403
     assert visitor().delete(f"/users/{other_id}").status_code == 401
 
@@ -197,3 +175,18 @@ def test_weak_or_oversized_passwords_are_refused(admin):
     assert admin.post("/users", json={"email": "a@example.com", "password": "short"}).status_code == 422
     assert admin.post("/users", json={"email": "a@example.com", "password": "x" * 73}).status_code == 422
     assert admin.post("/users", json={"email": "not-an-email", "password": "password123"}).status_code == 422
+
+
+# ---------- the session cookie ----------
+@pytest.mark.parametrize("cookie", ["rubbish", "a.b.c", ""])
+def test_a_forged_or_damaged_cookie_is_refused(cookie):
+    client = visitor()
+    client.cookies.set("session", cookie)
+    assert client.get("/tickets").status_code == 401
+
+
+def test_changing_the_role_in_the_database_applies_at_once(database, agent):
+    assert agent.get("/users").status_code == 403
+    with database() as db:
+        db.execute("UPDATE users SET role = 'admin' WHERE email = 'agent@example.com'")
+    assert agent.get("/users").status_code == 200

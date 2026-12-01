@@ -57,7 +57,7 @@ Next.js (web)  ──►  FastAPI (api)  ──►  Postgres (+ pgvector for sea
 **For developers**
 - Logs for every API request (method, path, status, time), every AI call (model, time, failures) and every
   step of the ticket pipeline. `LOG_LEVEL=DEBUG` adds prompts and answers.
-- One-command local setup with Docker Compose, demo data (`make seed`), 24 automated tests, and a GitHub Actions workflow.
+- One-command local setup with Docker Compose, demo data (`make seed`), automated tests, and a GitHub Actions workflow.
 - Secrets stay out of git: every `.env` file is ignored, and only the `.env.example` templates are committed.
 
 ## Who can do what
@@ -131,6 +131,27 @@ If you change the **embedding** model, also set `EMBED_DIM` to its vector size a
 
 Ticket text is treated as untrusted in every prompt, so a customer cannot give the AI instructions.
 
+## Database and login checks
+
+There are no models or ORM. The code runs plain SQL with [psycopg](https://www.psycopg.org), and rows come back
+as dictionaries:
+
+```python
+ticket = db.execute("SELECT * FROM tickets WHERE id = %s", [ticket_id]).fetchone()
+print(ticket["subject"])
+```
+
+Values are always passed separately (`%s`), never written into the SQL text. Nothing is saved until `db.commit()`.
+
+An endpoint is protected by one line (`core/deps.py`):
+
+```python
+user = Depends(get_current_user)   # any signed-in person
+user = Depends(require_admin)      # admins only
+```
+
+The login cookie holds only the user's id. The role is read from the `users` table on every request.
+
 ## Logs
 
 The API prints one line for each thing that happens. Follow them with `make logs`.
@@ -158,15 +179,14 @@ The API prints one line for each thing that happens. Follow them with `make logs
 ```
 backend/app/
   main.py            the FastAPI app
-  models.py          database tables
   schemas.py         the shapes of API requests and responses
   llm.py             talks to the AI models (ask_json and embed)
   jobs.py            the background job that runs after a ticket is created
   routers/           API endpoints: auth, tickets, drafts, kb, dashboard
   services/          triage, retrieval (search), drafting, chunking
-  core/              settings, database connection, login helpers
-backend/migrations/  table.sql (all tables) and seed.sql (admin login, sample knowledge base) for deployment
-backend/scripts/     seed.py (demo data), reindex.py, export_schema.py (writes table.sql)
+  core/              settings, database connection, login and role checks
+backend/migrations/  table.sql (all tables) and seed.sql (admin login, sample knowledge base)
+backend/scripts/     migrate.py (runs table.sql), seed.py (demo data), reindex.py
 backend/evals/       checks how accurate triage is (make eval)
 backend/tests/       automated tests (make test)
 frontend/app/        pages: submit, login, inbox, tickets/[id], kb, dashboard
@@ -176,7 +196,8 @@ frontend/lib/        api.ts (calls the backend) and types.ts
 ## Handy commands
 
 ```bash
-make test      # run the tests
+make test      # run the tests (they create their own database and drop it afterwards)
+make migrate   # apply changes you made to migrations/table.sql
 make lint      # check the code style
 make eval      # measure triage accuracy (needs Ollama running)
 make reindex   # re-embed the knowledge base after changing the embedding model
@@ -216,10 +237,9 @@ python -m scripts.reindex
 - `seed.sql` has no default password: it refuses to run without `-v admin_password=...`, and stores only a bcrypt hash.
 - Optional: add `-v agent_password='...'` for a second login with the agent role, or `-v demo_tickets=1` for 60 fake
   tickets so the dashboard has data (use that for a demo site, not a real one).
-- `table.sql` is generated from the models. After changing a model, run `make schema` and commit the result.
-  A test fails if the file falls behind the models.
-- It also tells Alembic the schema is already at the first migration, so later changes can use `alembic upgrade head`.
-  If you skip the SQL files and use Alembic alone, `alembic upgrade head` builds the same tables.
+- `table.sql` is the source of truth for the database. To change it, add a statement at the bottom that is safe to
+  run again (for example `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...`), then run `make migrate`.
+- On a host with Python you can run `python -m scripts.migrate` instead of step 1. It also uses `EMBED_DIM`.
 
 ## Not built yet
 

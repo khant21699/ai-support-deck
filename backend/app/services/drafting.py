@@ -2,12 +2,11 @@ import logging
 import re
 import time
 
+from psycopg.types.json import Json
 from pydantic import ValidationError
-from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.llm import LLMError, ask_json
-from app.models import AiDraft, Ticket
 from app.schemas import DraftResult
 from app.services.retrieval import search_kb
 
@@ -38,7 +37,7 @@ NO_ANSWER = (
 )
 
 
-def generate_draft(db: Session, ticket: Ticket):
+def generate_draft(db, ticket: dict):
     """Write a reply from the knowledge base and save it as a pending draft.
 
     A draft is never sent by itself: a human has to approve it first.
@@ -48,51 +47,52 @@ def generate_draft(db: Session, ticket: Ticket):
     hits = _find_evidence(db, ticket)
     reply = _write_reply(ticket, hits) if hits else None  # (text, citations), or None if it failed
 
-    draft = AiDraft(
-        ticket_id=ticket.id,
-        body=reply[0] if reply else NO_ANSWER,
-        citations=reply[1] if reply else [],
-        grounded=reply is not None,  # False means "no answer found in the knowledge base"
-        model=f"{settings.llm_provider}:{settings.llm_model}",
-        latency_ms=int((time.time() - started) * 1000),
-    )
-    db.add(draft)
-    db.flush()
-    return draft
+    return db.execute(
+        "INSERT INTO ai_drafts (ticket_id, body, citations, grounded, model, latency_ms) "
+        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+        [
+            ticket["id"],
+            reply[0] if reply else NO_ANSWER,
+            Json(reply[1] if reply else []),
+            reply is not None,  # grounded: False means "no answer found in the knowledge base"
+            f"{settings.llm_provider}:{settings.llm_model}",
+            int((time.time() - started) * 1000),
+        ],
+    ).fetchone()
 
 
-def _find_evidence(db: Session, ticket: Ticket):
+def _find_evidence(db, ticket: dict):
     """Search the knowledge base. Returns an empty list if nothing is relevant enough."""
     try:
-        hits = search_kb(db, f"{ticket.subject}\n{ticket.body}")
+        hits = search_kb(db, f"{ticket['subject']}\n{ticket['body']}")
     except LLMError as error:
-        log.warning("Ticket %s: knowledge base search failed: %s", ticket.id, error)
+        log.warning("Ticket %s: knowledge base search failed: %s", ticket["id"], error)
         return []
 
     best_similarity = max((hit.similarity for hit in hits), default=0)
     if best_similarity < settings.kb_min_score:
-        log.info("Ticket %s: nothing relevant in the knowledge base (best similarity %.2f)", ticket.id, best_similarity)
+        log.info("Ticket %s: nothing relevant in the knowledge base (best similarity %.2f)", ticket["id"], best_similarity)
         return []
     return hits
 
 
-def _write_reply(ticket: Ticket, hits: list):
+def _write_reply(ticket: dict, hits: list):
     """Ask the model to answer using only the evidence. Returns (text, citations) or None."""
     evidence = {f"E{number}": hit for number, hit in enumerate(hits, start=1)}
     evidence_text = "\n\n".join(f"[{name}] ({hit.article_title})\n{hit.content}" for name, hit in evidence.items())
-    prompt = PROMPT.format(evidence=evidence_text, subject=ticket.subject, body=ticket.body)
+    prompt = PROMPT.format(evidence=evidence_text, subject=ticket["subject"], body=ticket["body"])
 
     try:
         answer = ask_json(SYSTEM, prompt, DraftResult.model_json_schema())
         reply = DraftResult.model_validate(answer).answer
     except (LLMError, ValidationError) as error:
-        log.warning("Ticket %s: writing the reply failed: %s", ticket.id, error)
+        log.warning("Ticket %s: writing the reply failed: %s", ticket["id"], error)
         return None
 
     # Keep only citations that point at real evidence. A reply with none is not trusted.
     cited = [name for name in dict.fromkeys(re.findall(r"\[(E\d+)\]", reply)) if name in evidence]
     if not cited:
-        log.warning("Ticket %s: the reply had no valid citations, so it was discarded", ticket.id)
+        log.warning("Ticket %s: the reply had no valid citations, so it was discarded", ticket["id"])
         return None
 
     citations = [

@@ -1,4 +1,4 @@
-.PHONY: models up down seed schema reindex test lint eval logs
+.PHONY: models up down seed migrate reindex test lint eval logs
 
 LLM_MODEL ?= qwen2.5:7b
 EMBED_MODEL ?= nomic-embed-text
@@ -7,8 +7,8 @@ models:  ## pull the local Ollama models (override: make models LLM_MODEL=llama3
 	ollama pull $(LLM_MODEL)
 	ollama pull $(EMBED_MODEL)
 
-schema:  ## regenerate backend/migrations/table.sql after changing a model
-	docker compose run --rm api python -m scripts.export_schema
+migrate:  ## apply backend/migrations/table.sql after changing it
+	docker compose run --rm api python -m scripts.migrate
 
 reindex:  ## re-embed the knowledge base after changing the embedding model
 	docker compose run --rm api python -m scripts.reindex

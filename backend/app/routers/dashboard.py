@@ -1,101 +1,112 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.core.deps import get_current_user
-from app.models import AiDraft, Ticket, User, utcnow
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
+# Totals and medians for tickets created since a date. percentile_cont(0.5) is the median; it skips NULLs.
+TICKET_STATS = """
+    SELECT
+        count(*) AS total,
+        count(*) FILTER (WHERE status <> 'resolved') AS open,
+        percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY extract(epoch FROM first_response_at - created_at)::float8 / 60) AS first_response_minutes,
+        percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY extract(epoch FROM resolved_at - created_at)::float8 / 3600) AS resolution_hours
+    FROM tickets
+    WHERE created_at >= %s
+"""
+
+AI_STATS = """
+    SELECT
+        avg(edit_ratio) FILTER (WHERE status = 'edited') AS edit_ratio,
+        avg(latency_ms) AS latency_ms,
+        count(*) FILTER (WHERE NOT grounded) AS no_answer
+    FROM ai_drafts
+    WHERE created_at >= %s
+"""
+
+OPEN_BY_AGENT = """
+    SELECT u.email AS agent, count(*) AS open
+    FROM users u JOIN tickets t ON t.assignee_id = u.id
+    WHERE t.status <> 'resolved'
+    GROUP BY u.email
+    ORDER BY u.email
+"""
+
 
 @router.get("/summary")
-def summary(
-    days: int = Query(30, ge=1, le=365),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
-):
-    since = utcnow() - timedelta(days=days)
-    recent = Ticket.created_at >= since  # filter used by most queries below
-
-    total = db.scalar(select(func.count()).select_from(Ticket).where(recent))
-    not_resolved = db.scalar(select(func.count()).select_from(Ticket).where(recent, Ticket.status != "resolved"))
+def summary(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(get_current_user)):
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    stats = db.execute(TICKET_STATS, [since]).fetchone()
 
     return {
         "days": days,
-        "tickets": {"total": total, "open": not_resolved},
-        "median_first_response_minutes": median(
-            db, func.extract("epoch", Ticket.first_response_at - Ticket.created_at) / 60, recent
-        ),
-        "median_resolution_hours": median(
-            db, func.extract("epoch", Ticket.resolved_at - Ticket.created_at) / 3600, recent
-        ),
+        "tickets": {"total": stats["total"], "open": stats["open"]},
+        "median_first_response_minutes": rounded(stats["first_response_minutes"], 1),
+        "median_resolution_hours": rounded(stats["resolution_hours"], 1),
         "ai": ai_stats(db, since),
-        "by_category": count_by(db, Ticket.category, recent),
-        "by_priority": count_by(db, Ticket.priority, recent),
-        "by_sentiment": count_by(db, Ticket.sentiment, recent),
-        "open_by_agent": open_by_agent(db),
+        "by_category": count_by(db, "category", since),
+        "by_priority": count_by(db, "priority", since),
+        "by_sentiment": count_by(db, "sentiment", since),
+        "open_by_agent": db.execute(OPEN_BY_AGENT).fetchall(),
     }
 
 
 @router.get("/timeseries")
-def timeseries(
-    days: int = Query(30, ge=1, le=365),
-    db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
-):
+def timeseries(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(get_current_user)):
     """Tickets created and resolved per day, for the volume chart."""
-    since = utcnow() - timedelta(days=days)
-    day = func.date_trunc("day", Ticket.created_at)
-    resolved = func.sum(case((Ticket.status == "resolved", 1), else_=0))
-
+    since = datetime.now(timezone.utc) - timedelta(days=days)
     rows = db.execute(
-        select(day, func.count(), resolved).where(Ticket.created_at >= since).group_by(day).order_by(day)
-    ).all()
-    return [{"day": row[0].date().isoformat(), "created": row[1], "resolved": int(row[2] or 0)} for row in rows]
+        """
+        SELECT date_trunc('day', created_at) AS day,
+               count(*) AS created,
+               count(*) FILTER (WHERE status = 'resolved') AS resolved
+        FROM tickets
+        WHERE created_at >= %s
+        GROUP BY day
+        ORDER BY day
+        """,
+        [since],
+    ).fetchall()
+    return [{**row, "day": row["day"].date().isoformat()} for row in rows]
 
 
-def median(db: Session, value, recent):
-    """Median of `value` over recent tickets, rounded. None when there is no data."""
-    result = db.scalar(select(func.percentile_cont(0.5).within_group(value)).where(recent, value.is_not(None)))
-    return round(float(result), 1) if result is not None else None
+def rounded(value, digits: int):
+    """Round a database number. None stays None (it means there is no data)."""
+    return round(float(value), digits) if value is not None else None
 
 
-def count_by(db: Session, column, recent):
-    """{"billing": 12, "technical": 7, ...} for a column such as category or priority."""
-    rows = db.execute(select(column, func.count()).where(recent, column.is_not(None)).group_by(column)).all()
-    return {value: count for value, count in rows}
+def count_by(db, column: str, since):
+    """{"billing": 12, "technical": 7, ...}. `column` is one of the fixed names used above, never user input."""
+    rows = db.execute(
+        f"SELECT {column} AS value, count(*) AS total FROM tickets "
+        f"WHERE created_at >= %s AND {column} IS NOT NULL GROUP BY {column}",
+        [since],
+    ).fetchall()
+    return {row["value"]: row["total"] for row in rows}
 
 
-def ai_stats(db: Session, since):
+def ai_stats(db, since):
     """How often agents accepted the AI's drafts, and how fast the AI was."""
-    recent = AiDraft.created_at >= since
-    outcomes = dict(db.execute(select(AiDraft.status, func.count()).where(recent).group_by(AiDraft.status)).all())
+    rows = db.execute(
+        "SELECT status, count(*) AS total FROM ai_drafts WHERE created_at >= %s GROUP BY status", [since]
+    ).fetchall()
+    outcomes = {row["status"]: row["total"] for row in rows}
+    stats = db.execute(AI_STATS, [since]).fetchone()
 
     reviewed = outcomes.get("approved", 0) + outcomes.get("edited", 0) + outcomes.get("rejected", 0)
     accepted = outcomes.get("approved", 0) + outcomes.get("edited", 0)
-    average_edit = db.scalar(select(func.avg(AiDraft.edit_ratio)).where(recent, AiDraft.status == "edited"))
-    average_latency = db.scalar(select(func.avg(AiDraft.latency_ms)).where(recent))
-    no_answer = db.scalar(select(func.count()).select_from(AiDraft).where(recent, AiDraft.grounded.is_(False)))
 
     return {
         "drafts_reviewed": reviewed,
         "outcomes": outcomes,
         "acceptance_rate": round(accepted / reviewed, 3) if reviewed else None,
         "approved_as_is_rate": round(outcomes.get("approved", 0) / reviewed, 3) if reviewed else None,
-        "avg_edit_ratio": round(float(average_edit), 3) if average_edit is not None else None,
-        "avg_latency_ms": int(average_latency) if average_latency is not None else None,
-        "ungrounded_drafts": no_answer,
+        "avg_edit_ratio": rounded(stats["edit_ratio"], 3),
+        "avg_latency_ms": int(stats["latency_ms"]) if stats["latency_ms"] is not None else None,
+        "ungrounded_drafts": stats["no_answer"],
     }
-
-
-def open_by_agent(db: Session):
-    rows = db.execute(
-        select(User.email, func.count(Ticket.id))
-        .join(Ticket, Ticket.assignee_id == User.id)
-        .where(Ticket.status != "resolved")
-        .group_by(User.email)
-    ).all()
-    return [{"agent": email, "open": count} for email, count in rows]

@@ -2,15 +2,11 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 Category = Literal["billing", "technical", "account", "shipping", "feature_request", "other"]
 Priority = Literal["low", "normal", "high", "urgent"]
 Sentiment = Literal["positive", "neutral", "negative"]
-
-
-class ORM(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
 
 
 # ---------- auth ----------
@@ -19,7 +15,7 @@ class LoginIn(BaseModel):
     password: str
 
 
-class UserOut(ORM):
+class UserOut(BaseModel):
     id: uuid.UUID
     email: str
     role: str
@@ -59,7 +55,7 @@ class TicketUpdate(BaseModel):
     priority: Priority | None = None
 
 
-class MessageOut(ORM):
+class MessageOut(BaseModel):
     id: uuid.UUID
     author_type: str
     body: str
@@ -77,7 +73,7 @@ class Citation(BaseModel):
     snippet: str
 
 
-class DraftOut(ORM):
+class DraftOut(BaseModel):
     id: uuid.UUID
     body: str
     citations: list[Citation] = []
@@ -89,7 +85,7 @@ class DraftOut(ORM):
     created_at: datetime
 
 
-class TicketListItem(ORM):
+class TicketListItem(BaseModel):
     id: uuid.UUID
     subject: str
     customer_email: str
@@ -125,7 +121,7 @@ class KbArticleIn(BaseModel):
     body: str = Field(min_length=10)
 
 
-class KbArticleOut(ORM):
+class KbArticleOut(BaseModel):
     id: int
     title: str
     body: str

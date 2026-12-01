@@ -17,9 +17,9 @@ services:
 
   migrate:
     build: ./backend
-    command: alembic upgrade head
+    command: python -m scripts.migrate
     environment: &api_env
-      DATABASE_URL: postgresql+psycopg://postgres:dev@postgres:5432/support
+      DATABASE_URL: postgresql://postgres:dev@postgres:5432/support
       SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CORS_ORIGINS: http://localhost:3000

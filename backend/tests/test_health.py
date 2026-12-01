@@ -18,12 +18,12 @@ def test_health():
     assert r.json() == {"status": "ok"}
 
 
-def test_protected_routes_require_login():
+def test_protected_routes_require_login(database):
     assert client.get("/tickets").status_code == 401
     assert client.get("/dashboard/summary").status_code == 401
 
 
-def test_each_request_is_logged_with_status_and_time(caplog):
+def test_each_request_is_logged_with_status_and_time(database, caplog):
     with caplog.at_level(logging.INFO, logger="app.api"):
         client.get("/tickets")
     assert "GET /tickets -> 401" in caplog.text

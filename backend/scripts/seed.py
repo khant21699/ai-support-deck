@@ -5,16 +5,12 @@ It works without an AI model. Knowledge base text is only embedded if the embedd
 (otherwise run `make reindex` later).
 """
 import random
-from datetime import timedelta
-
-from sqlalchemy import select
+from datetime import datetime, timedelta, timezone
 
 from app.core.config import settings
-from app.core.db import SessionLocal
+from app.core.db import connect
 from app.core.security import hash_password
-from app.llm import LLMError, embed
-from app.models import AiDraft, KbArticle, KbChunk, Message, Ticket, User, utcnow
-from app.services.chunking import chunk_text
+from app.routers.kb import save_chunks
 
 KB_ARTICLES = [
     ("Resetting your password",
@@ -57,105 +53,108 @@ USUAL_PRIORITY = {
 
 
 def create_users(db):
-    if db.scalar(select(User).where(User.email == settings.admin_email)):
+    if db.execute("SELECT 1 FROM users WHERE email = %s", [settings.admin_email]).fetchone():
         return
-    db.add(User(email=settings.admin_email, password_hash=hash_password(settings.admin_password), role="admin"))
-    db.add(User(email="agent@example.com", password_hash=hash_password("agent12345"), role="agent"))
+    for email, password, role in [
+        (settings.admin_email, settings.admin_password, "admin"),
+        ("agent@example.com", "agent12345", "agent"),
+    ]:
+        db.execute(
+            "INSERT INTO users (email, password_hash, role) VALUES (%s, %s, %s)", [email, hash_password(password), role]
+        )
     db.commit()
     print(f"Created users: {settings.admin_email} (admin) and agent@example.com (agent)")
 
 
 def create_knowledge_base(db):
-    if db.scalar(select(KbArticle)):
+    if db.execute("SELECT 1 FROM kb_articles LIMIT 1").fetchone():
         return
 
-    try:
-        embed(["test"])
-        can_embed = True
-    except LLMError:
-        can_embed = False
-        print("The embedding model is not reachable: saving articles without embeddings (run `make reindex` later)")
-
     for title, body in KB_ARTICLES:
-        pieces = chunk_text(f"{title}\n\n{body}")
-        vectors = embed(pieces) if can_embed else [None] * len(pieces)
-        article = KbArticle(title=title, body=body)
-        article.chunks = [
-            KbChunk(ordinal=number, content=piece, embedding=vector)
-            for number, (piece, vector) in enumerate(zip(pieces, vectors, strict=False))
-        ]
-        db.add(article)
+        article = db.execute(
+            "INSERT INTO kb_articles (title, body) VALUES (%s, %s) RETURNING id", [title, body]
+        ).fetchone()
+        save_chunks(db, article["id"], title, body)
     db.commit()
     print(f"Created {len(KB_ARTICLES)} knowledge base articles")
 
 
-def fake_ticket(agents):
-    """Make one ticket with a message and an AI draft, with random times and outcomes."""
+def create_fake_ticket(db, agent_ids):
+    """Make one ticket with its messages and an AI draft, with random times and outcomes."""
     category, subject, body = random.choice(TICKET_TEMPLATES)
-    created = utcnow() - timedelta(days=random.random() * 60, hours=random.random() * 8)
+    created = datetime.now(timezone.utc) - timedelta(days=random.random() * 60, hours=random.random() * 8)
     is_resolved = random.random() < 0.75
 
-    ticket = Ticket(
-        subject=subject,
-        body=body,
-        customer_email=f"customer{random.randint(1, 80)}@example.com",
-        status="resolved" if is_resolved else "open",
-        ai_status="done",
-        category=category,
-        priority=random.choices([USUAL_PRIORITY[category], "normal", "urgent"], weights=[6, 3, 1])[0],
-        sentiment=random.choice(["negative", "neutral", "neutral", "positive"]),
-        assignee_id=random.choice(agents).id,
-        created_at=created,
-    )
-    ticket.messages.append(Message(author_type="customer", body=body, created_at=created))
-
-    draft = AiDraft(
-        ticket_id=ticket.id,
-        body="Thanks for reaching out. Here is how to resolve this [E1].",
-        grounded=random.random() > 0.12,
-        model="seed",
-        latency_ms=random.randint(800, 6000),
-        created_at=created + timedelta(seconds=30),
-    )
-    ticket.drafts.append(draft)
-
+    # What the agent did with the draft (only for resolved tickets).
+    draft_body = "Thanks for reaching out. Here is how to resolve this [E1]."
+    outcome, final_body, edit_ratio, replied, resolved = "pending", None, None, None, None
     if is_resolved:
         replied = created + timedelta(minutes=random.randint(3, 240))
+        resolved = replied + timedelta(hours=random.randint(0, 36))
         outcome = random.choices(["approved", "edited", "rejected"], weights=[55, 33, 12])[0]
-        draft.status = outcome
-        draft.reviewed_at = replied
         if outcome == "approved":
-            draft.final_body = draft.body
-            draft.edit_ratio = 0.0
+            final_body, edit_ratio = draft_body, 0.0
         elif outcome == "edited":
-            draft.final_body = draft.body + " (edited)"
-            draft.edit_ratio = round(random.uniform(0.05, 0.6), 3)
-        ticket.first_response_at = replied
-        ticket.resolved_at = replied + timedelta(hours=random.randint(0, 36))
-        ticket.messages.append(Message(author_type="agent", body=draft.final_body or "Handled manually.", created_at=replied))
+            final_body, edit_ratio = draft_body + " (edited)", round(random.uniform(0.05, 0.6), 3)
 
-    return ticket
+    ticket_id = db.execute(
+        "INSERT INTO tickets (subject, body, customer_email, status, ai_status, category, priority, sentiment, "
+        "assignee_id, created_at, first_response_at, resolved_at) "
+        "VALUES (%s, %s, %s, %s, 'done', %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        [
+            subject,
+            body,
+            f"customer{random.randint(1, 80)}@example.com",
+            "resolved" if is_resolved else "open",
+            category,
+            random.choices([USUAL_PRIORITY[category], "normal", "urgent"], weights=[6, 3, 1])[0],
+            random.choice(["negative", "neutral", "neutral", "positive"]),
+            random.choice(agent_ids),
+            created,
+            replied,
+            resolved,
+        ],
+    ).fetchone()["id"]
+
+    add_message = "INSERT INTO messages (ticket_id, author_type, body, created_at) VALUES (%s, %s, %s, %s)"
+    db.execute(add_message, [ticket_id, "customer", body, created])
+    if is_resolved:
+        db.execute(add_message, [ticket_id, "agent", final_body or "Handled manually.", replied])
+
+    db.execute(
+        "INSERT INTO ai_drafts (ticket_id, body, grounded, status, final_body, edit_ratio, model, latency_ms, "
+        "created_at, reviewed_at) VALUES (%s, %s, %s, %s, %s, %s, 'seed', %s, %s, %s)",
+        [
+            ticket_id,
+            draft_body,
+            random.random() > 0.12,
+            outcome,
+            final_body,
+            edit_ratio,
+            random.randint(800, 6000),
+            created + timedelta(seconds=30),
+            replied,
+        ],
+    )
 
 
 def create_tickets(db):
-    if db.scalar(select(Ticket).limit(1)):
+    if db.execute("SELECT 1 FROM tickets LIMIT 1").fetchone():
         print("Tickets already exist, skipping.")
         return
-    agents = db.scalars(select(User)).all()
-    db.add_all([fake_ticket(agents) for _ in range(200)])
+    agent_ids = [row["id"] for row in db.execute("SELECT id FROM users ORDER BY email").fetchall()]
+    for _ in range(200):
+        create_fake_ticket(db, agent_ids)
     db.commit()
     print("Created 200 fake tickets spread over the last 60 days")
 
 
 def main():
     random.seed(7)  # same fake data every time
-    db = SessionLocal()
-    try:
+    with connect() as db:
         create_users(db)
         create_knowledge_base(db)
         create_tickets(db)
-    finally:
-        db.close()
 
 
 if __name__ == "__main__":

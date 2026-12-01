@@ -1,31 +1,28 @@
-import uuid
+"""The login and role checks. Add one to an endpoint to protect it:
 
-from fastapi import Cookie, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+    user = Depends(get_current_user)   any signed-in person (agent or admin)
+    user = Depends(require_admin)      admins only
+
+`user` is a dict: {"id": ..., "email": ..., "role": "admin" or "agent"}.
+"""
+from fastapi import Cookie, Depends, HTTPException
 
 from app.core.db import get_db
-from app.core.security import decode_session_token
-from app.models import User
+from app.core.security import read_session_token
 
 COOKIE_NAME = "session"
 
 
-def get_current_user(
-    session: str | None = Cookie(default=None, alias=COOKIE_NAME),
-    db: Session = Depends(get_db),
-) -> User:
-    if not session:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
-    payload = decode_session_token(session)
-    if not payload:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired session")
-    user = db.get(User, uuid.UUID(payload["sub"]))
+def get_current_user(session: str | None = Cookie(default=None), db=Depends(get_db)):
+    """Who is calling? The cookie says which user; the database says whether they still exist and their role."""
+    user_id = read_session_token(session) if session else None
+    user = db.execute("SELECT id, email, role FROM users WHERE id = %s", [user_id]).fetchone() if user_id else None
     if not user:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
+        raise HTTPException(401, "Not authenticated")
     return user
 
 
-def require_admin(user: User = Depends(get_current_user)) -> User:
-    if user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin only")
+def require_admin(user=Depends(get_current_user)):
+    if user["role"] != "admin":
+        raise HTTPException(403, "Admin only")
     return user

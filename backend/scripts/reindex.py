@@ -4,41 +4,36 @@ Run this after changing EMBED_PROVIDER, EMBED_MODEL or EMBED_DIM:   python -m sc
 If the vector size changed, the column is resized first (old vectors are dropped, because
 vectors from different models cannot be compared).
 """
-from sqlalchemy import select, text
-
 from app.core.config import settings
-from app.core.db import SessionLocal
+from app.core.db import connect
 from app.llm import embed
-from app.models import KbChunk
 
 BATCH_SIZE = 32
 
 
 def main():
-    db = SessionLocal()
-    try:
+    with connect() as db:
         # What size is the column right now?
-        current_size = db.scalar(
-            text("SELECT atttypmod FROM pg_attribute WHERE attrelid = 'kb_chunks'::regclass AND attname = 'embedding'")
-        )
+        current_size = db.execute(
+            "SELECT atttypmod AS size FROM pg_attribute "
+            "WHERE attrelid = 'kb_chunks'::regclass AND attname = 'embedding'"
+        ).fetchone()["size"]
         if current_size != settings.embed_dim:
             print(f"Resizing the embedding column from {current_size} to {settings.embed_dim}")
-            db.execute(text(f"ALTER TABLE kb_chunks ALTER COLUMN embedding TYPE vector({int(settings.embed_dim)}) USING NULL"))
+            db.execute(f"ALTER TABLE kb_chunks ALTER COLUMN embedding TYPE vector({int(settings.embed_dim)}) USING NULL")
             db.commit()
 
-        chunk_ids = db.scalars(select(KbChunk.id).order_by(KbChunk.id)).all()
-        print(f"Embedding {len(chunk_ids)} chunks with {settings.embed_provider}:{settings.embed_model}")
+        chunks = db.execute("SELECT id, content FROM kb_chunks ORDER BY id").fetchall()
+        print(f"Embedding {len(chunks)} chunks with {settings.embed_provider}:{settings.embed_model}")
 
-        for start in range(0, len(chunk_ids), BATCH_SIZE):
-            chunks = db.scalars(select(KbChunk).where(KbChunk.id.in_(chunk_ids[start : start + BATCH_SIZE]))).all()
-            vectors = embed([chunk.content for chunk in chunks])
-            for chunk, vector in zip(chunks, vectors, strict=False):
-                chunk.embedding = vector
+        for start in range(0, len(chunks), BATCH_SIZE):
+            batch = chunks[start : start + BATCH_SIZE]
+            vectors = embed([chunk["content"] for chunk in batch])
+            for chunk, vector in zip(batch, vectors, strict=False):
+                db.execute("UPDATE kb_chunks SET embedding = %s::vector WHERE id = %s", [str(vector), chunk["id"]])
             db.commit()
-            print(f"  {min(start + BATCH_SIZE, len(chunk_ids))}/{len(chunk_ids)}")
+            print(f"  {start + len(batch)}/{len(chunks)}")
         print("Done.")
-    finally:
-        db.close()
 
 
 if __name__ == "__main__":

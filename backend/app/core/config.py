@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
     # Database and web
-    database_url: str = "postgresql+psycopg://postgres:dev@localhost:5432/support"
+    database_url: str = "postgresql://postgres:dev@localhost:5432/support"
     secret_key: str = "change-me"
     cors_origins: str = "http://localhost:3000"  # comma separated
     cookie_secure: bool = False  # set true in production (https)
