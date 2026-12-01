@@ -1,7 +1,9 @@
 """The three kinds of people: anonymous visitors, agents and admins."""
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from app.core.deps import require_admin, require_staff
 from app.core.security import hash_password
 from app.main import app
 from app.routers import tickets as tickets_router
@@ -190,3 +192,58 @@ def test_changing_the_role_in_the_database_applies_at_once(database, agent):
     with database() as db:
         db.execute("UPDATE users SET role = 'admin' WHERE email = 'agent@example.com'")
     assert agent.get("/users").status_code == 200
+
+
+# ---------- a signed-in person who is not staff (for example a future customer account) ----------
+SOME_ID = "00000000-0000-0000-0000-000000000000"
+STAFF_ONLY = [
+    ("get", "/tickets"),
+    ("get", f"/tickets/{SOME_ID}"),
+    ("patch", f"/tickets/{SOME_ID}"),
+    ("post", f"/tickets/{SOME_ID}/messages"),
+    ("post", f"/tickets/{SOME_ID}/draft/regenerate"),
+    ("post", f"/drafts/{SOME_ID}/approve"),
+    ("post", f"/drafts/{SOME_ID}/edit"),
+    ("post", f"/drafts/{SOME_ID}/reject"),
+    ("get", "/dashboard/summary"),
+    ("get", "/dashboard/timeseries"),
+    ("get", "/kb/articles"),
+    ("get", "/users"),
+]
+
+
+@pytest.fixture()
+def customer(database):
+    with database() as db:
+        db.execute(ADD_USER, ["customer@example.com", hash_password("customer password"), "customer"])
+    return logged_in("customer@example.com", "customer password")
+
+
+@pytest.mark.parametrize(("method", "path"), STAFF_ONLY)
+def test_a_customer_account_cannot_reach_staff_endpoints(customer, method, path):
+    body = {"body": "hello", "final_body": "hello"} if method != "get" else None
+    assert customer.request(method.upper(), path, json=body).status_code == 403
+
+
+def test_a_customer_account_can_still_ask_who_it_is(customer):
+    assert customer.get("/auth/me").json()["role"] == "customer"
+
+
+def test_every_new_endpoint_must_choose_who_can_use_it():
+    """Fails when an endpoint has no role check. Add it to PUBLIC only if anyone really may call it."""
+    public = {"/health", "/auth/login", "/auth/logout", "/auth/me", ("POST", "/tickets")}
+
+    def checks(dependant):
+        for child in dependant.dependencies:
+            yield child.call
+            yield from checks(child)
+
+    unprotected = [
+        f"{method} {route.path}"
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.path != "/boom"  # /boom is added by test_health
+        for method in route.methods
+        if route.path not in public and (method, route.path) not in public
+        and not {require_staff, require_admin} & set(checks(route.dependant))
+    ]
+    assert unprotected == []

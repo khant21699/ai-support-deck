@@ -3,7 +3,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.db import get_db
-from app.core.deps import get_current_user, require_admin
+from app.core.deps import require_admin, require_staff
 from app.llm import LLMError, embed
 from app.schemas import KbArticleIn, KbArticleOut
 from app.services.chunking import chunk_text
@@ -30,7 +30,7 @@ def save_chunks(db, article_id: int, title: str, body: str):
 
 
 @router.get("", response_model=list[KbArticleOut])
-def list_articles(db=Depends(get_db), _=Depends(get_current_user)):
+def list_articles(db=Depends(get_db), _=Depends(require_staff)):
     return db.execute("SELECT * FROM kb_articles ORDER BY updated_at DESC").fetchall()
 
 

@@ -5,7 +5,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.db import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_staff
 from app.schemas import DraftEdit, DraftOut
 
 log = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def _send(db, ticket_id: uuid.UUID, body: str):
 
 
 @router.post("/{draft_id}/approve", response_model=DraftOut)
-def approve(draft_id: uuid.UUID, db=Depends(get_db), user=Depends(get_current_user)):
+def approve(draft_id: uuid.UUID, db=Depends(get_db), user=Depends(require_staff)):
     draft = _pending_draft(db, draft_id)
     reviewed = _review(db, draft_id, "approved", final_body=draft["body"], edit_ratio=0.0)
     _send(db, draft["ticket_id"], draft["body"])
@@ -51,7 +51,7 @@ def approve(draft_id: uuid.UUID, db=Depends(get_db), user=Depends(get_current_us
 
 
 @router.post("/{draft_id}/edit", response_model=DraftOut)
-def edit(draft_id: uuid.UUID, data: DraftEdit, db=Depends(get_db), user=Depends(get_current_user)):
+def edit(draft_id: uuid.UUID, data: DraftEdit, db=Depends(get_db), user=Depends(require_staff)):
     draft = _pending_draft(db, draft_id)
     similarity = difflib.SequenceMatcher(None, draft["body"], data.final_body).ratio()
     changed = round(1 - similarity, 3)
@@ -63,7 +63,7 @@ def edit(draft_id: uuid.UUID, data: DraftEdit, db=Depends(get_db), user=Depends(
 
 
 @router.post("/{draft_id}/reject", response_model=DraftOut)
-def reject(draft_id: uuid.UUID, db=Depends(get_db), user=Depends(get_current_user)):
+def reject(draft_id: uuid.UUID, db=Depends(get_db), user=Depends(require_staff)):
     draft = _pending_draft(db, draft_id)
     reviewed = _review(db, draft_id, "rejected")
     db.commit()

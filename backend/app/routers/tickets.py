@@ -6,7 +6,7 @@ from collections import defaultdict, deque
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 
 from app.core.db import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_staff
 from app.jobs import process_ticket
 from app.schemas import MessageIn, MessageOut, TicketCreate, TicketOut, TicketPage, TicketUpdate
 
@@ -65,7 +65,7 @@ def list_tickets(
     limit: int = Query(25, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db=Depends(get_db),
-    _=Depends(get_current_user),
+    _=Depends(require_staff),
 ):
     values = {
         "status": status or None,
@@ -102,12 +102,12 @@ def _ticket_with_history(db, ticket_id: uuid.UUID):
 
 
 @router.get("/{ticket_id}", response_model=TicketOut)
-def get_ticket(ticket_id: uuid.UUID, db=Depends(get_db), _=Depends(get_current_user)):
+def get_ticket(ticket_id: uuid.UUID, db=Depends(get_db), _=Depends(require_staff)):
     return _ticket_with_history(db, ticket_id)
 
 
 @router.patch("/{ticket_id}", response_model=TicketOut)
-def update_ticket(ticket_id: uuid.UUID, data: TicketUpdate, db=Depends(get_db), _=Depends(get_current_user)):
+def update_ticket(ticket_id: uuid.UUID, data: TicketUpdate, db=Depends(get_db), _=Depends(require_staff)):
     _get_ticket(db, ticket_id)
     changes = data.model_dump(exclude_unset=True)  # only the fields the caller sent
     if changes:
@@ -121,7 +121,7 @@ def update_ticket(ticket_id: uuid.UUID, data: TicketUpdate, db=Depends(get_db), 
 
 
 @router.post("/{ticket_id}/messages", response_model=MessageOut, status_code=201)
-def add_agent_message(ticket_id: uuid.UUID, data: MessageIn, db=Depends(get_db), _=Depends(get_current_user)):
+def add_agent_message(ticket_id: uuid.UUID, data: MessageIn, db=Depends(get_db), _=Depends(require_staff)):
     _get_ticket(db, ticket_id)
     message = db.execute(
         "INSERT INTO messages (ticket_id, author_type, body) VALUES (%s, 'agent', %s) RETURNING *",
@@ -137,7 +137,7 @@ def regenerate_draft(
     ticket_id: uuid.UUID,
     background: BackgroundTasks,
     db=Depends(get_db),
-    _=Depends(get_current_user),
+    _=Depends(require_staff),
 ):
     _get_ticket(db, ticket_id)
     db.execute("UPDATE tickets SET ai_status = 'pending' WHERE id = %s", [ticket_id])

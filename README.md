@@ -146,9 +146,13 @@ Values are always passed separately (`%s`), never written into the SQL text. Not
 An endpoint is protected by one line (`core/deps.py`):
 
 ```python
-user = Depends(get_current_user)   # any signed-in person
+user = Depends(require_staff)      # agents and admins
 user = Depends(require_admin)      # admins only
+user = Depends(get_current_user)   # anyone signed in, whatever their role
 ```
+
+Tickets, drafts, the dashboard and the knowledge base need `require_staff`, so an account with another role
+(for example a customer account added later) is refused with a 403. A test fails if a new endpoint has no role check.
 
 The login cookie holds only the user's id. The role is read from the `users` table on every request.
 

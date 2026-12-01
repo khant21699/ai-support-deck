@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, Query
 
 from app.core.db import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_staff
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
@@ -39,7 +39,7 @@ OPEN_BY_AGENT = """
 
 
 @router.get("/summary")
-def summary(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(get_current_user)):
+def summary(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(require_staff)):
     since = datetime.now(timezone.utc) - timedelta(days=days)
     stats = db.execute(TICKET_STATS, [since]).fetchone()
 
@@ -57,7 +57,7 @@ def summary(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(g
 
 
 @router.get("/timeseries")
-def timeseries(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(get_current_user)):
+def timeseries(days: int = Query(30, ge=1, le=365), db=Depends(get_db), _=Depends(require_staff)):
     """Tickets created and resolved per day, for the volume chart."""
     since = datetime.now(timezone.utc) - timedelta(days=days)
     rows = db.execute(
